@@ -366,3 +366,41 @@ func TestToJSONDataSharedContainerDepthBoundary(t *testing.T) {
 		}
 	}
 }
+
+// ToJSONData gives a caller the tree the processor reads, so a limit the
+// caller checks before calling it counts the same values.
+func TestToJSONData(t *testing.T) {
+	type term struct {
+		ID string `json:"@id"`
+	}
+	got, err := ToJSONData(map[string]interface{}{
+		"@context": map[string]interface{}{"a": term{ID: "https://ex.org/a"}},
+		"n":        []int{1, 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]interface{}{
+		"@context": map[string]interface{}{"a": map[string]interface{}{"@id": "https://ex.org/a"}},
+		"n":        []interface{}{json.Number("1"), json.Number("2")},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+
+	plain := map[string]interface{}{"a": []interface{}{"b"}}
+	same, err := ToJSONData(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reflect.ValueOf(same).Pointer() != reflect.ValueOf(plain).Pointer() {
+		t.Fatal("a value already in JSON form was copied")
+	}
+
+	cyclic := map[string]interface{}{}
+	cyclic["self"] = cyclic
+	var ldErr *JsonLdError
+	if _, err := ToJSONData(cyclic); !errors.As(err, &ldErr) || ldErr.Code != InvalidInput {
+		t.Fatalf("cyclic value: err = %v, want InvalidInput", err)
+	}
+}
