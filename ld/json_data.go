@@ -31,6 +31,26 @@ func toJSONData(value interface{}) (interface{}, error) {
 	return r.value, err
 }
 
+// ToJSONData returns value as the processor reads it: map[string]interface{},
+// []interface{}, string, float64 or json.Number, bool and nil. A value of any
+// other Go type, such as int, []string, map[string]string or a struct, is
+// read through encoding/json, with its numbers kept as json.Number. A caller
+// that checks a document before handing it to the processor, such as
+// counting its context terms, checks this result so it reads what the
+// processor reads.
+//
+// A value nested deeper than 10000 levels, which includes a value that
+// contains itself, a float64 that is NaN or infinite, a json.Number that is
+// not a JSON number, and a value encoding/json cannot marshal are refused with
+// an InvalidInput JsonLdError.
+//
+// The result is not a copy: a container that needs no change is returned as
+// it is, and a container shared in value stays shared. A caller that changes
+// the result changes value, so it copies the result first.
+func ToJSONData(value interface{}) (interface{}, error) {
+	return toJSONData(value)
+}
+
 // jsonContainerKey names a map, or a slice with its length, by the memory
 // it points to.
 type jsonContainerKey struct {
