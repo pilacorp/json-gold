@@ -55,6 +55,58 @@ func TestNodeMapDropsEqualValuesOnly(t *testing.T) {
 	}
 }
 
+// The strings values share are equal by content at every length, wherever
+// each value's copy of them is stored.
+func TestNodeMapComparesSharedStringsByContent(t *testing.T) {
+	for _, size := range []int{5, maxInlineKey - 1, maxInlineKey, maxInlineKey + 1, 1000} {
+		tag := "xx" + strings.Repeat("-a", (size-1)/2)
+		a := tag[len(tag)-size:]
+		b := a[:size-1] + "b"
+		value := func(entry, s string) string {
+			return fmt.Sprintf(`{"@value":"v",%q:%q}`, entry, s)
+		}
+		values := []string{
+			value("@language", a), value("@language", b), value("@index", a), value("@index", b),
+			value("@type", "urn:"+a[4:]), value("@type", "urn:"+b[4:]),
+			fmt.Sprintf(`{"@id":"urn:%s"}`, a[4:]), fmt.Sprintf(`{"@id":"urn:%s"}`, b[4:]),
+			fmt.Sprintf(`{"@value":%q}`, a), fmt.Sprintf(`{"@value":%q}`, b),
+			fmt.Sprintf(`{"@value":"#0;","@language":%q}`, a), `{"@value":"v"}`,
+		}
+		var in interface{}
+		doc := `{"@id":"urn:s","urn:p":[` + strings.Join(append(values, values...), ",") + `]}`
+		if err := json.Unmarshal([]byte(doc), &in); err != nil {
+			t.Fatal(err)
+		}
+		flat, err := NewJsonLdProcessor().Flatten(in, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := flat.([]interface{})[0].(map[string]interface{})["urn:p"].([]interface{})
+		if len(kept) != len(values) {
+			t.Fatalf("size %d: kept %d values, want %d", size, len(kept), len(values))
+		}
+	}
+}
+
+// A string that begins another one in the same memory is not equal to it.
+func TestNodeMapKeepsAStringApartFromItsBeginning(t *testing.T) {
+	long := "xx" + strings.Repeat("-a", maxInlineKey)
+	for _, entry := range []string{"@language", "@index"} {
+		in := map[string]interface{}{"@id": "urn:s", "urn:p": []interface{}{
+			map[string]interface{}{"@value": "v", entry: long},
+			map[string]interface{}{"@value": "v", entry: long[:len(long)-2]},
+		}}
+		flat, err := NewJsonLdProcessor().Flatten(in, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept := flat.([]interface{})[0].(map[string]interface{})["urn:p"].([]interface{})
+		if len(kept) != 2 {
+			t.Fatalf("%s: kept %d values, want 2", entry, len(kept))
+		}
+	}
+}
+
 // Numbers compare by value, as toRDF writes them: -0 equals 0, and a
 // json.Number equals any number with the same float64 value.
 func TestNodeMapDropsValuesEqualByGoEquality(t *testing.T) {

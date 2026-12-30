@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -51,7 +52,7 @@ type Context struct {
 	options         *JsonLdOptions
 	inverse         map[string]interface{} // cache for inverse context
 	previousContext *Context
-	fastCurieMap    map[string]interface{}
+	prefixIndex     []FastCurieEntry // see prefixes
 
 	// termBaseURL is the base URL of the local context whose terms are
 	// being defined; createTermDefinition stores it in each definition.
@@ -67,6 +68,10 @@ type Context struct {
 	// validated holds the scoped contexts validateScopedContext has checked
 	// in this processor call. It is shared and nil like documents.
 	validated map[scopedContextKey]*scopedChecks
+
+	// shared holds what this processor call derived from language tags and
+	// datatypes. It is shared and nil like documents.
+	shared *sharedStrings
 
 	// reads, while validateScopedContext checks a scoped context against
 	// this context, collects every term looked up in it. It is not copied.
@@ -125,7 +130,6 @@ type TermDefinition struct {
 	HasLanguage  bool     // Indicates if the term explicitly specifies a language
 	BaseURL      string   // The base URL of the context that defined the term; its scoped context resolves against it
 
-	termHasColon bool // whether the term contains a colon (:)
 }
 
 func (td *TermDefinition) Copy() *TermDefinition {
@@ -190,9 +194,11 @@ func (td *TermDefinition) resolvedContext() interface{} {
 	return td.Context
 }
 
+// FastCurieEntry is an IRI that terms can be a prefix for.
 type FastCurieEntry struct {
-	iri   string
-	terms []string
+	iri    string
+	terms  []string // shortest first
+	parent int      // the entry with the longest IRI this one starts with, or -1
 }
 
 // NewContext creates and returns a new Context object.
@@ -206,7 +212,6 @@ func NewContext(values map[string]interface{}, options *JsonLdOptions) *Context 
 		options:         options,
 		TermDefinitions: make(map[string]*TermDefinition),
 		Protected:       make(map[string]bool),
-		fastCurieMap:    make(map[string]any),
 	}
 
 	context.Values.Base = options.Base
@@ -236,7 +241,7 @@ func (c *Context) AsMap() map[string]interface{} {
 		"termDefinitions": c.TermDefinitions,
 		"inverse":         c.inverse,
 		"protected":       c.Protected,
-		"fastCurieMap":    c.fastCurieMap,
+		"fastCurieMap":    c.prefixIndex,
 	}
 	if c.previousContext != nil {
 		res["previousContext"] = c.previousContext.AsMap()
@@ -254,6 +259,7 @@ func CopyContext(ctx *Context) *Context {
 	context := NewContext(nil, ctx.options)
 	context.documents = ctx.documents
 	context.validated = ctx.validated
+	context.shared = ctx.shared
 	context.scopedApplied = ctx.scopedApplied
 	if ctx.Values != nil {
 		values := *ctx.Values
@@ -292,11 +298,11 @@ func (c *Context) overlay() *Context {
 		Values:          &values,
 		TermDefinitions: make(map[string]*TermDefinition),
 		Protected:       make(map[string]bool),
-		fastCurieMap:    make(map[string]any),
 		options:         c.options,
 		previousContext: c.previousContext,
 		documents:       c.documents,
 		validated:       c.validated,
+		shared:          c.shared,
 		scopedApplied:   c.scopedApplied,
 		base:            c,
 	}
@@ -543,6 +549,7 @@ func (c *Context) parse(localContext interface{}, baseURL string, remote *remote
 			nullCtx := NewContext(nil, c.options)
 			nullCtx.documents = c.documents
 			nullCtx.validated = c.validated
+			nullCtx.shared = c.shared
 			nullCtx.scopedApplied = c.scopedApplied
 			if !propagate {
 				nullCtx.previousContext = result
@@ -719,7 +726,7 @@ func (c *Context) parse(localContext interface{}, baseURL string, remote *remote
 				result.Values.Language = ""
 			} else if languageString, isString := languageValue.(string); isString {
 				result.Values.HasLanguage = true
-				result.Values.Language = strings.ToLower(languageString)
+				result.Values.Language = c.shared.lower(languageString)
 			} else {
 				return nil, NewJsonLdError(InvalidDefaultLanguage, languageValue)
 			}
@@ -829,6 +836,16 @@ func (c *Context) parse(localContext interface{}, baseURL string, remote *remote
 // CompactValue performs value compaction on an object with @value or @id as the only property.
 // See https://www.w3.org/TR/2019/CR-json-ld11-api-20191212/#value-compaction
 func (c *Context) CompactValue(activeProperty string, value map[string]interface{}) (interface{}, error) {
+	compacted, err := c.compactValue(activeProperty, value)
+	if literal, isLiteral := compacted.(jsonLiteral); isLiteral {
+		return CloneDocument(literal.value), err
+	}
+	return compacted, err
+}
+
+// compactValue is CompactValue, with the value of a JSON literal that becomes
+// the whole result held in a jsonLiteral.
+func (c *Context) compactValue(activeProperty string, value map[string]interface{}) (interface{}, error) {
 
 	// 1
 	var result interface{} = value
@@ -904,6 +921,12 @@ func (c *Context) CompactValue(activeProperty string, value map[string]interface
 			}
 		}
 	} else if hasType && typeVal == propType { // 5
+		if typeVal == "@json" {
+			// Step 11 compacts the keys of any map, and names no exception for
+			// a JSON literal (w3c/json-ld-api issue 653). JSON-LD 1.1 §4.2.2
+			// has a processor not interpret the literal, so its keys stay.
+			return jsonLiteral{value["@value"]}, nil
+		}
 		// compact common datatype
 		result = value["@value"]
 	} else if propType == "@none" || (hasType && typeVal != propType) { // 6
@@ -1093,12 +1116,10 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 		}
 	}
 
-	// always compute whether term has a colon as an optimization for _compact_iri
 	colIndex := strings.Index(term, ":")
 	termHasColon := colIndex > 0
 
 	definition.Reverse = false
-	definition.termHasColon = termHasColon
 
 	// 11)
 	if reverseValue, present := val["@reverse"]; present {
@@ -1413,7 +1434,7 @@ func (c *Context) createTermDefinition(context map[string]interface{}, term stri
 	_, hasType := val["@type"]
 	if languageVal, hasLanguage := val["@language"]; hasLanguage && !hasType {
 		if language, isString := languageVal.(string); isString {
-			s := strings.ToLower(language)
+			s := c.shared.lower(language)
 			definition.Language = &s
 			definition.HasLanguage = true
 		} else if languageVal == nil {
@@ -1659,7 +1680,7 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 		// the IRI mapping associated with prefix and suffix.
 		termDef, _ := c.termDefinition(prefix)
 		if termDef != nil && termDef.ID != "" && termDef.Prefix != nil && *termDef.Prefix {
-			return termDef.ID + suffix, nil
+			return c.shared.concat(termDef.ID, "", suffix), nil
 		} else if IsAbsoluteIri(value) {
 			// Otherwise, if the value has the form of an absolute IRI, return it
 			return value, nil
@@ -1669,18 +1690,10 @@ func (c *Context) ExpandIri(value string, relative bool, vocab bool, context map
 
 	// 5)
 	if vocabValue := c.Values.Vocab; vocab && vocabValue != nil {
-		return *vocabValue + value, nil
+		return c.shared.concat(*vocabValue, "", value), nil
 	} else if relative {
 		// 6)
-		baseValue := c.Values.Base
-		hasBase := baseValue != ""
-		var base string
-		if hasBase {
-			base = baseValue
-		} else {
-			base = ""
-		}
-		return Resolve(base, value), nil
+		return c.shared.resolve(c.Values.Base, value), nil
 	} else if context != nil && IsRelativeIri(value) {
 		return "", NewJsonLdError(InvalidIRIMapping, "not an absolute IRI: "+value)
 	}
@@ -1729,7 +1742,7 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 			var defaultLanguage string
 			langVal, hasLang := c.Values.Language, c.Values.HasLanguage
 			if dir := c.Values.Direction; hasLang && dir != "" {
-				defaultLanguage = fmt.Sprintf("%s_%s", langVal, dir)
+				defaultLanguage = c.shared.withDirection(langVal, dir)
 			} else {
 				if hasLang {
 					defaultLanguage = langVal
@@ -1778,8 +1791,6 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 				if !hasID {
 					containers = append(containers, "@graph@id", "@graph@id@set")
 				}
-			} else if isObject && !IsValue(value) {
-				containers = append(containers, "@id", "@id@set", "@type", "@set@type")
 			}
 
 			// 2.3)
@@ -1820,14 +1831,16 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 						langVal, hasLang := itemMap["@language"]
 						if hasDir {
 							if hasLang {
-								itemLanguage = fmt.Sprintf("%s_%s", itemMap["@language"], dirVal)
+								itemLanguage = c.shared.withDirection(langVal, dirVal)
 							} else {
 								itemLanguage = fmt.Sprintf("_%s", dirVal)
 							}
 						} else if hasLang {
 							itemLanguage = langVal.(string)
 						} else if typeVal, hasType := itemMap["@type"]; hasType {
-							itemType = typeVal.(string)
+							if itemTypeStr, isString := typeVal.(string); isString {
+								itemType = itemTypeStr
+							}
 						} else {
 							itemLanguage = "@null"
 						}
@@ -1877,7 +1890,7 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 					if hasLang && !hasIndex {
 						containers = append(containers, "@language", "@language@set")
 						if dir, hasDir := valueMap["@direction"]; hasDir {
-							typeLanguageValue = fmt.Sprintf("%s_%s", langVal, dir)
+							typeLanguageValue = c.shared.withDirection(langVal, dir)
 						} else {
 							typeLanguageValue = langVal.(string)
 						}
@@ -1886,12 +1899,17 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 					} else if typeVal, hasType := valueMap["@type"]; hasType {
 						// 2.7.1.2)
 						typeLanguage = "@type"
-						typeLanguageValue = typeVal.(string)
+						// a type that is no string, as expansion gives a value
+						// under a @type container, matches the type of no term
+						typeLanguageValue, _ = typeVal.(string)
 					}
 				} else {
 					// 2.7.2)
 					typeLanguage = "@type"
 					typeLanguageValue = "@id"
+					if isObject && !IsGraph(value) {
+						containers = append(containers, "@id", "@id@set", "@type", "@set@type")
+					}
 				}
 				// 2.7.3)
 				containers = append(containers, "@set")
@@ -1962,8 +1980,8 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 			// of the form language-tag_direction, add just the _direction part, to select
 			//terms that have that direction.
 			for _, pv := range preferredValues {
-				if idx := strings.LastIndex(pv, "_"); idx != -1 {
-					preferredValues = append(preferredValues, pv[idx:])
+				if direction := c.shared.directionOf(pv); direction != "" {
+					preferredValues = append(preferredValues, direction)
 				}
 			}
 
@@ -1996,46 +2014,29 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 	compactIRI := ""
 
 	// 5)
-	partialMatches := make([]FastCurieEntry, 0)
-	iriMap := c.fastCurieMap
-	// check for partial matches of against `iri`, which means look until
-	// iri.length - 1, not full length
-	maxPartialLength := len(iri) - 1
-	for i := 0; i < maxPartialLength; i++ {
-		iriAny, ok := iriMap[string(iri[i])]
-		if !ok {
-			break
-		}
-		iriMap = iriAny.(map[string]interface{})
-		if arrAny, ok := iriMap[""]; ok {
-			entry := arrAny.([]FastCurieEntry)[0]
-			partialMatches = append(partialMatches, entry)
-		}
-	}
-	// check partial matches in reverse order to prefer longest ones first
-	for i := len(partialMatches) - 1; i >= 0; i-- {
-		entry := partialMatches[i]
-		for _, term := range entry.terms {
-			termDefinitionAny, ok := c.termDefinition(term)
-			if !ok {
-				continue
+	index := c.prefixes()
+	for i := longestPrefix(index, iri); i >= 0; i = index[i].parent {
+		suffix := iri[len(index[i].iri):]
+		for _, term := range index[i].terms {
+			if compactIRI != "" && len(term)+1+len(suffix) > len(compactIRI) {
+				break
 			}
-
 			// a CURIE is usable if:
 			// 1. it has no mapping, OR
 			// 2. value is null, which means we're not compacting an @value, AND
 			//   the mapping matches the IRI
-			curie := term + ":" + iri[len(entry.iri):]
-			prefix := termDefinitionAny.Prefix
-			curieMapping, hasCurie := c.termDefinition(curie)
-
-			isUsableCurie := prefix != nil && *prefix && (!hasCurie || value == nil && curieMapping != nil && curieMapping.ID == iri)
+			curie := c.shared.concat(term, ":", suffix)
+			mapping, isTerm := c.termDefinition(curie)
+			if isTerm && (value != nil || mapping == nil || mapping.ID != iri) {
+				continue
+			}
 
 			// select curie if it is shorter or the same length but lexicographically
 			// less than the current choice
-			if isUsableCurie && (compactIRI == "" || CompareShortestLeast(curie, compactIRI)) {
+			if compactIRI == "" || CompareShortestLeast(curie, compactIRI) {
 				compactIRI = curie
 			}
+			break // the terms after this one make a longer or greater curie
 		}
 	}
 
@@ -2045,12 +2046,9 @@ func (c *Context) CompactIri(iri string, value interface{}, relativeToVocab bool
 
 	// If iri could be confused with a compact IRI using a term in this context,
 	// signal an error
-	for term, td := range c.TermDefinitions {
-		if td != nil {
-			prefix := td.Prefix
-			if prefix != nil && *prefix && strings.HasPrefix(iri, term+":") {
-				return "", NewJsonLdError(IRIConfusedWithPrefix, fmt.Sprintf("Absolute IRI %s confused with prefix %s", iri, term))
-			}
+	if term, _, hasColon := strings.Cut(iri, ":"); hasColon {
+		if td, _ := c.termDefinition(term); td != nil && td.Prefix != nil && *td.Prefix {
+			return "", NewJsonLdError(IRIConfusedWithPrefix, fmt.Sprintf("Absolute IRI %s confused with prefix %s", iri, term))
 		}
 	}
 
@@ -2127,9 +2125,6 @@ func (c *Context) GetInverse() map[string]interface{} {
 	terms := GetKeys(c.TermDefinitions)
 	sort.Sort(ShortestLeast(terms))
 
-	// variables for building fast CURIE map
-	irisToTerms := make(map[string][]string, 0)
-
 	for _, term := range terms {
 		definition, _ := c.termDefinition(term)
 		// 3.1)
@@ -2155,31 +2150,18 @@ func (c *Context) GetInverse() map[string]interface{} {
 		// 3.4 + 3.5)
 		var containerMap map[string]interface{}
 		containerMapVal, present := c.inverse[iri]
-		isKeyword := IsKeyword(iri)
-		termHasColon := definition.termHasColon
 		if !present {
 			containerMap = make(map[string]interface{})
 			c.inverse[iri] = containerMap
-
-			if !isKeyword && !termHasColon {
-				// init IRI to term map and fast CURIE map
-				irisToTerms[iri] = []string{term}
-				entry := FastCurieEntry{iri: iri, terms: irisToTerms[iri]}
-				letter := string(iri[0])
-				if val, ok := c.fastCurieMap[letter]; ok {
-					arr := val.([]FastCurieEntry)
-					arr = append(arr, entry)
-					c.fastCurieMap[letter] = arr
-				} else {
-					c.fastCurieMap[letter] = []FastCurieEntry{entry}
-				}
-			}
 		} else {
 			containerMap = containerMapVal.(map[string]interface{})
-			if !isKeyword && !termHasColon {
-				// add IRI to term match
-				irisToTerms[iri] = append(irisToTerms[iri], term)
-			}
+		}
+
+		// §6.2.2 offers a literal, or a list of them, a term of type @json with
+		// an @index container too. Expansion reads a map under such a term as the
+		// literal (§5.1.2 step 13.6), so the value would come back as another one.
+		if definition.Type == "@json" && slices.Contains(definition.Container, "@index") {
+			continue
 		}
 
 		// 3.6 + 3.7)
@@ -2222,7 +2204,7 @@ func (c *Context) GetInverse() map[string]interface{} {
 			}
 		} else if typeVal != "" {
 			typeMap := typeLanguageMap["@type"].(map[string]interface{})
-			if _, hasValue := typeMap["@type"]; !hasValue {
+			if _, hasValue := typeMap[typeVal]; !hasValue {
 				typeMap[typeVal] = term
 			}
 		} else if hasLang && hasDir {
@@ -2230,7 +2212,7 @@ func (c *Context) GetInverse() map[string]interface{} {
 			langDir := "@null"
 
 			if langVal != nil && dirVal != nil {
-				langDir = fmt.Sprintf("%s_%s", *langVal, *dirVal)
+				langDir = c.shared.withDirection(*langVal, *dirVal)
 			} else if langVal != nil {
 				langDir = *langVal
 			} else if dirVal != nil {
@@ -2296,46 +2278,69 @@ func (c *Context) GetInverse() map[string]interface{} {
 		}
 	}
 
-	// build fast CURIE map
-	for key := range c.fastCurieMap {
-		buildIriMap(c.fastCurieMap, key, 1)
-	}
-
 	// 4)
 	return c.inverse
 }
 
-// buildIriMap runs a recursive algorithm to build a lookup map for quickly finding
-// potential CURIEs.
-//
-// iriMap is the map to build.
-// key is the current key in the map to work on.
-// idx is the index into the IRI to compare.
-func buildIriMap(iriMap map[string]interface{}, key string, idx int) {
-	entries := iriMap[key].([]FastCurieEntry)
-	next := make(map[string]interface{}, 0)
-	iriMap[key] = next
-
-	for _, entry := range entries {
-		letter := ""
-		iri := entry.iri
-		if idx < len(iri) {
-			letter = string(iri[idx])
-		}
-		if val, ok := next[letter]; ok {
-			arr := val.([]FastCurieEntry)
-			arr = append(arr, entry)
-			next[letter] = arr
-		} else {
-			next[letter] = []FastCurieEntry{entry}
+// prefixes returns the IRIs that the terms with a true prefix flag stand for,
+// in order, building them on first use. An IRI is compared as a whole string,
+// so the cost of the index does not grow with the length of the IRIs.
+func (c *Context) prefixes() []FastCurieEntry {
+	if c.prefixIndex != nil {
+		return c.prefixIndex
+	}
+	terms := make([]string, 0)
+	for term, td := range c.TermDefinitions {
+		if td != nil && td.Prefix != nil && *td.Prefix && td.ID != "" {
+			terms = append(terms, term)
 		}
 	}
-	for key := range next {
-		if key == "" {
+	sort.Slice(terms, func(i, j int) bool {
+		if a, b := c.TermDefinitions[terms[i]].ID, c.TermDefinitions[terms[j]].ID; a != b {
+			return a < b
+		}
+		return CompareShortestLeast(terms[i], terms[j])
+	})
+
+	index := make([]FastCurieEntry, 0, len(terms))
+	for _, term := range terms {
+		iri := c.TermDefinitions[term].ID
+		last := len(index) - 1
+		if last >= 0 && index[last].iri == iri {
+			index[last].terms = append(index[last].terms, term)
 			continue
 		}
-		buildIriMap(next, key, idx+1)
+		parent := last
+		for parent >= 0 && !strings.HasPrefix(iri, index[parent].iri) {
+			parent = index[parent].parent
+		}
+		index = append(index, FastCurieEntry{iri: iri, terms: []string{term}, parent: parent})
 	}
+	c.prefixIndex = index
+	return index
+}
+
+// longestPrefix returns the entry with the longest IRI that iri starts with
+// and is longer than, or -1.
+func longestPrefix(index []FastCurieEntry, iri string) int {
+	// every IRI in the index that iri starts with is that of the entry sorted
+	// just before iri or of one of its parents
+	i := sort.Search(len(index), func(i int) bool { return index[i].iri >= iri }) - 1
+	if i < 0 {
+		return i
+	}
+	before := index[i].iri
+	if strings.HasPrefix(iri, before) {
+		return i
+	}
+	common := 0
+	for common < min(len(before), len(iri)) && before[common] == iri[common] {
+		common++
+	}
+	for i >= 0 && len(index[i].iri) > common {
+		i = index[i].parent
+	}
+	return i
 }
 
 // SelectTerm picks the preferred compaction term from the inverse context entry.
@@ -2399,6 +2404,16 @@ func (c *Context) HasContainerMapping(property string, val string) bool {
 	}
 
 	return false
+}
+
+// isNone reports whether a key of a map container reads as @none: the keyword
+// itself or a term for it. No other form of a key can expand to a keyword.
+func (c *Context) isNone(key string) bool {
+	if key == "@none" {
+		return true
+	}
+	td := c.GetTermDefinition(key)
+	return td != nil && td.ID == "@none"
 }
 
 // IsReverseProperty returns true if the given property is a reverse property

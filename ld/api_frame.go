@@ -452,12 +452,7 @@ func (api *JsonLdApi) matchFrame(state *FramingContext, subjects []string,
 							// recurse into subject reference
 							itemid := listitem.(map[string]interface{})["@id"].(string)
 
-							var subframe map[string]interface{}
-							if containsProp && IsList(framePropVal.([]interface{})[0]) {
-								subframe = framePropVal.([]interface{})[0].(map[string]interface{})["@list"].([]interface{})[0].(map[string]interface{})
-							} else {
-								subframe = flags
-							}
+							subframe := firstFrame(firstFrame(framePropVal, flags)["@list"], flags)
 							stateEmbedded := state.embedded
 							state.embedded = true
 							res, err := api.matchFrame(state, []string{itemid}, subframe, list, "@list")
@@ -485,12 +480,7 @@ func (api *JsonLdApi) matchFrame(state *FramingContext, subjects []string,
 					// If frame does not exist, create a new frame using a new map with properties
 					// for @embed, @explicit and @requireAll taken from embed, explicit and requireAll.
 
-					var subframe map[string]interface{}
-					if containsProp {
-						subframe = framePropVal.([]interface{})[0].(map[string]interface{})
-					} else {
-						subframe = flags
-					}
+					subframe := firstFrame(framePropVal, flags)
 
 					if IsSubjectReference(item) { // recurse into subject reference
 						itemid := itemMap["@id"].(string)
@@ -584,13 +574,7 @@ func (api *JsonLdApi) matchFrame(state *FramingContext, subjects []string,
 							}
 							AddValue(output["@reverse"], reverseProp, []interface{}{}, true,
 								false, true, false)
-							var subframe map[string]interface{}
-							sf := reverse.(map[string]interface{})[reverseProp]
-							if sfArray, isArray := sf.([]interface{}); isArray {
-								subframe = sfArray[0].(map[string]interface{})
-							} else {
-								subframe = sf.(map[string]interface{})
-							}
+							subframe := firstFrame(reverse.(map[string]interface{})[reverseProp], flags)
 							res, err := api.matchFrame(state, []string{subject}, subframe, outputReverse.(map[string]interface{})[reverseProp], property)
 							if err != nil {
 								return nil, err
@@ -668,6 +652,17 @@ func validateFrame(frame interface{}) error {
 	}
 
 	return nil
+}
+
+// firstFrame returns the first of the frames a property has, or none if the
+// frame has no value for the property.
+func firstFrame(frames interface{}, none map[string]interface{}) map[string]interface{} {
+	if values := Arrayify(frames); len(values) > 0 {
+		if frame, isMap := values[0].(map[string]interface{}); isMap {
+			return frame
+		}
+	}
+	return none
 }
 
 // frameValueKeys hold flags, patterns and defaults, not frames.
@@ -1045,20 +1040,20 @@ func FilterSubject(state *FramingContext, subject map[string]interface{}, frame 
 		} else if IsList(thisFrame) {
 			// 2.8 as list pattern: must be checked before the generic isMap wildcard,
 			// because list objects are also maps.
-			listValue := thisFrame.(map[string]interface{})["@list"].([]interface{})[0]
+			listValue := firstFrame(thisFrame.(map[string]interface{})["@list"], nil)
 			if len(nodeValues) > 0 && IsList(nodeValues[0]) {
 				nodeListValues := nodeValues[0].(map[string]interface{})["@list"]
 
 				if IsValue(listValue) {
 					for _, lv := range nodeListValues.([]interface{}) {
-						if valueMatch(listValue.(map[string]interface{}), lv.(map[string]interface{})) {
+						if valueMatch(listValue, lv.(map[string]interface{})) {
 							matchThis = true
 							break
 						}
 					}
 				} else if IsSubject(listValue) || IsSubjectReference(listValue) {
 					for _, lv := range nodeListValues.([]interface{}) {
-						if nodeMatch(state, listValue.(map[string]interface{}), lv.(map[string]interface{}), requireAll) {
+						if nodeMatch(state, listValue, lv.(map[string]interface{}), requireAll) {
 							matchThis = true
 							break
 						}

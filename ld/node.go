@@ -291,6 +291,17 @@ func objectToRDF(item interface{}, issuer *IdentifierIssuer, graphName string, t
 			return NewLiteral(string(jsonLiteralValByte), RDFJSONLiteral, ""), triples, nil
 		}
 
+		// §8.2.2: a datatype that is no IRI gives null, and so no statement.
+		// Expansion gives a value under a @type container an array of types.
+		datatypeStr, isString := datatype.(string)
+		if datatype != nil && !isString {
+			if safeMode {
+				return nil, triples, NewJsonLdError(InvalidRdfTerm,
+					fmt.Sprintf("the @type of a value object is not an IRI: %v", datatype))
+			}
+			return nil, triples, nil
+		}
+
 		// convert to XSD datatypes as appropriate
 		booleanVal, isBool := value.(bool)
 		floatVal, isFloat := value.(float64)
@@ -322,7 +333,6 @@ func objectToRDF(item interface{}, issuer *IdentifierIssuer, graphName string, t
 		// 2^63 converts to a different int64 on each CPU architecture.
 		isInteger := isFloat && math.Trunc(floatVal) == floatVal && math.Abs(floatVal) < 1e21
 
-		datatypeStr, _ := datatype.(string)
 		if isBool || isFloat {
 			// convert to XSD datatype
 			if isBool {

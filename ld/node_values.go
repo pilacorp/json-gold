@@ -55,6 +55,14 @@ func writeJSONKey(sb *strings.Builder, v interface{}) bool {
 		sb.WriteString(strconv.Quote(x))
 	case float64:
 		return writeFloatKey(sb, x)
+	case int64: // a native xsd:integer, which FromRDF gives
+		// outside this range a float64 cannot hold every integer
+		if -1<<53 <= x && x <= 1<<53 {
+			return writeFloatKey(sb, float64(x))
+		}
+		sb.WriteByte('i')
+		sb.WriteString(strconv.FormatInt(x, 10))
+		sb.WriteByte(';')
 	case json.Number:
 		// toRDF writes a json.Number from its float64 value, so 1, 1.0 and the
 		// float64 1 are one value. Text that does not parse keeps its own key.
@@ -96,14 +104,31 @@ func writeJSONKey(sb *strings.Builder, v interface{}) bool {
 // only by direction would make the same quad twice.
 var valueEntries = [...]string{"@value", "@type", "@language", "@index"}
 
+// nodeValues adds values to node map properties, dropping a value equal to
+// one already there in constant time. AddValue finds duplicates by scanning
+// the property's array, which is quadratic for a property with many values.
+// The index lives for one algorithm run, and learns a property's existing
+// values the first time it touches that property.
+type nodeValues struct {
+	seen    map[nodeProperty]map[string]struct{}
+	strings stringNumbers
+}
+
 // valueKey returns the key under which CompareValues finds v equal to
-// another value. It reports false for a list object, which equals nothing,
-// and for a value it cannot encode, such as an int in a map built by hand.
-func valueKey(v interface{}) (string, bool) {
+// another value of the same run. It reports false for a list object, which
+// equals nothing, and for a value it cannot encode, such as an int in a map
+// built by hand.
+//
+// Many values can share one long string: a @type, @language, @index or @id,
+// or the @value that a property-valued index gives them. So a key holds the
+// number of such a string, not a copy of it.
+func (nv *nodeValues) valueKey(v interface{}) (string, bool) {
+	var sb strings.Builder
 	m, isMap := v.(map[string]interface{})
 	if !isMap {
-		k, ok := jsonKey(v)
-		return "p" + k, ok
+		sb.WriteByte('p')
+		ok := nv.writeSharedKey(&sb, v)
+		return sb.String(), ok
 	}
 	_, hasValue := m["@value"]
 	id, hasID := m["@id"]
@@ -111,28 +136,57 @@ func valueKey(v interface{}) (string, bool) {
 	case hasValue && hasID:
 		return "", false
 	case hasValue:
-		var sb strings.Builder
 		sb.WriteByte('v')
 		for _, e := range valueEntries {
-			if !writeJSONKey(&sb, m[e]) {
+			if !nv.writeSharedKey(&sb, m[e]) {
 				return "", false
 			}
 		}
 		return sb.String(), true
 	case hasID:
-		k, ok := jsonKey(id)
-		return "i" + k, ok
+		sb.WriteByte('i')
+		ok := nv.writeSharedKey(&sb, id)
+		return sb.String(), ok
 	}
 	return "", false
 }
 
-// nodeValues adds values to node map properties, dropping a value equal to
-// one already there in constant time. AddValue finds duplicates by scanning
-// the property's array, which is quadratic for a property with many values.
-// The index lives for one algorithm run, and learns a property's existing
-// values the first time it touches that property.
-type nodeValues struct {
-	seen map[nodeProperty]map[string]struct{}
+// maxInlineKey is the length up to which a key holds a shared string itself,
+// which costs less than numbering it.
+const maxInlineKey = 64
+
+// writeSharedKey is writeJSONKey for a string that other values may share.
+func (nv *nodeValues) writeSharedKey(sb *strings.Builder, v interface{}) bool {
+	s, isString := v.(string)
+	if !isString || len(s) <= maxInlineKey {
+		return writeJSONKey(sb, v)
+	}
+	sb.WriteByte('#')
+	sb.WriteString(strconv.Itoa(nv.strings.number(s)))
+	sb.WriteByte(';')
+	return true
+}
+
+// stringNumbers gives equal strings one number and different strings
+// different numbers. A string seen before at the same place in memory is
+// found without reading its bytes.
+type stringNumbers struct {
+	byID    map[stringID]int
+	byValue map[string]int
+}
+
+func (n *stringNumbers) number(s string) int {
+	id := identify(s)
+	if num, found := n.byID[id]; found {
+		return num
+	}
+	num, found := n.byValue[s]
+	if !found {
+		num = len(n.byValue)
+		n.byValue[s] = num
+	}
+	n.byID[id] = num
+	return num
 }
 
 type nodeProperty struct {
@@ -141,7 +195,10 @@ type nodeProperty struct {
 }
 
 func newNodeValues() *nodeValues {
-	return &nodeValues{seen: make(map[nodeProperty]map[string]struct{})}
+	return &nodeValues{
+		seen:    make(map[nodeProperty]map[string]struct{}),
+		strings: stringNumbers{byID: make(map[stringID]int), byValue: make(map[string]int)},
+	}
 }
 
 // add has the effect of AddValue(node, property, value, true, false, false,
@@ -169,13 +226,13 @@ func (nv *nodeValues) add(node map[string]interface{}, property string, value in
 	if !indexed {
 		set = make(map[string]struct{}, len(values))
 		for _, v := range values {
-			if k, ok := valueKey(v); ok {
+			if k, ok := nv.valueKey(v); ok {
 				set[k] = struct{}{}
 			}
 		}
 		nv.seen[key] = set
 	}
-	k, ok := valueKey(value)
+	k, ok := nv.valueKey(value)
 	if !ok {
 		// CompareValues may still find it equal to a value of its own Go
 		// type, so scan as AddValue does
