@@ -98,9 +98,6 @@ type RDFDataset struct {
 	Graphs map[string][]*Quad
 
 	context map[string]string
-
-	// indicates that this dataset has had no duplicates (guaranteed by the serializer) at the time it's been parsed
-	parsedWithoutDuplicates bool
 }
 
 // RDFSerializer can serialize and de-serialize RDFDatasets.
@@ -242,14 +239,15 @@ var nilIRI = NewIRI(RDFNil)
 // GraphToRDF creates an array of RDF triples for the given graph.
 func (ds *RDFDataset) GraphToRDF(graphName string, graph map[string]interface{}, issuer *IdentifierIssuer,
 	produceGeneralizedRdf bool) error {
-	return ds.graphToRDF(graphName, graph, issuer, produceGeneralizedRdf, false)
+	return ds.graphToRDF(graphName, graph, issuer, produceGeneralizedRdf, false, newTermValidity())
 }
 
 // graphToRDF is GraphToRDF. With safeMode, a statement left out because an
 // IRI or language tag is not well-formed (§8.1) is an error instead, so the
-// caller does not sign or verify a dataset that silently lost data.
+// caller does not sign or verify a dataset that silently lost data. The
+// graphs of one dataset share v.
 func (ds *RDFDataset) graphToRDF(graphName string, graph map[string]interface{}, issuer *IdentifierIssuer,
-	produceGeneralizedRdf, safeMode bool) error {
+	produceGeneralizedRdf, safeMode bool, v *termValidity) error {
 	// 4.2)
 	triples := make([]*Quad, 0)
 	// 4.3)
@@ -316,10 +314,9 @@ func (ds *RDFDataset) graphToRDF(graphName string, graph map[string]interface{},
 
 	// drop invalid statements (other than IRIs)
 	//
-	// A graph repeats the same IRIs (predicates, types, datatypes) across many
-	// statements, and validating an IRI runs the IsURL regular expression, so
-	// results are remembered for the duration of this call.
-	v := make(iriValidity)
+	// A dataset repeats the same IRIs (predicates, types, datatypes) across many
+	// statements, and the values of a term share its language tag. Validating
+	// either runs a regular expression, so v remembers the results.
 	sanitisedTriples := make([]*Quad, 0, len(triples))
 	for _, t := range triples {
 		if v.validQuad(t) {
@@ -372,9 +369,9 @@ var wellFormedLanguageTag = regexp.MustCompile(`(?i)^(?:` +
 
 // invalidLiteral reports whether l breaks JSON-LD 1.1 API §8.1: a language
 // tag that is not well-formed, including the empty tag of a language-tagged
-// string, or a datatype IRI that validIRI rejects.
-func invalidLiteral(l Literal, validIRI func(string) bool) bool {
-	if (l.Language != "" || l.Datatype == RDFLangString) && !wellFormedLanguageTag.MatchString(l.Language) {
+// string, or a datatype IRI. validTag and validIRI are the two tests.
+func invalidLiteral(l Literal, validTag, validIRI func(string) bool) bool {
+	if (l.Language != "" || l.Datatype == RDFLangString) && !validTag(l.Language) {
 		return true
 	}
 	return l.Datatype != "" && !validIRI(l.Datatype)
@@ -388,38 +385,57 @@ func InvalidNode(node Node) bool {
 			return true
 		}
 	case Literal:
-		return invalidLiteral(v, validIRI)
+		return invalidLiteral(v, wellFormedLanguageTag.MatchString, validIRI)
 	}
 
 	return false
 }
 
-// iriValidity remembers the result of validIRI per IRI. It is local to one
-// GraphToRDF call, so it needs no locking and is bounded by the graph's size.
-type iriValidity map[string]bool
+// termValidity remembers the result of validIRI per IRI and of
+// wellFormedLanguageTag per stored copy of a language tag. It is local to one
+// ToRDF call, or to one GraphToRDF call made by hand, so it needs no locking
+// and is bounded by the dataset's size.
+type termValidity struct {
+	iris map[string]bool
+	tags map[stringID]bool
+}
 
-func (v iriValidity) validIRI(val string) bool {
-	if ok, seen := v[val]; seen {
+func newTermValidity() *termValidity {
+	return &termValidity{iris: make(map[string]bool), tags: make(map[stringID]bool)}
+}
+
+func (v *termValidity) validIRI(val string) bool {
+	if ok, seen := v.iris[val]; seen {
 		return ok
 	}
 	ok := validIRI(val)
-	v[val] = ok
+	v.iris[val] = ok
 	return ok
 }
 
-// invalidNode is InvalidNode with IRI results taken from v.
-func (v iriValidity) invalidNode(node Node) bool {
+func (v *termValidity) validTag(tag string) bool {
+	id := identify(tag)
+	if ok, seen := v.tags[id]; seen {
+		return ok
+	}
+	ok := wellFormedLanguageTag.MatchString(tag)
+	v.tags[id] = ok
+	return ok
+}
+
+// invalidNode is InvalidNode with IRI and language tag results taken from v.
+func (v *termValidity) invalidNode(node Node) bool {
 	switch n := node.(type) {
 	case IRI:
 		return !v.validIRI(n.Value)
 	case Literal:
-		return invalidLiteral(n, v.validIRI)
+		return invalidLiteral(n, v.validTag, v.validIRI)
 	}
 	return false
 }
 
-// validQuad is Quad.Valid with IRI results taken from v.
-func (v iriValidity) validQuad(q *Quad) bool {
+// validQuad is Quad.Valid with IRI and language tag results taken from v.
+func (v *termValidity) validQuad(q *Quad) bool {
 	return (q.Subject == nil || !v.invalidNode(q.Subject)) &&
 		(q.Predicate == nil || !v.invalidNode(q.Predicate)) &&
 		(q.Object == nil || !v.invalidNode(q.Object)) &&

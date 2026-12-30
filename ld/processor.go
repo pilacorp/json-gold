@@ -190,6 +190,7 @@ func newCallContext(opts *JsonLdOptions) *Context {
 	ctx := NewContext(nil, opts)
 	ctx.documents = make(map[string]*RemoteDocument)
 	ctx.validated = make(map[scopedContextKey]*scopedChecks)
+	ctx.shared = newSharedStrings()
 	ctx.scopedApplied = opts.callCounter()
 	return ctx
 }
@@ -477,7 +478,8 @@ func (jldp *JsonLdProcessor) Frame(input interface{}, frame interface{}, opts *J
 		return nil, err
 	}
 
-	compacted, err := api.Compact(activeCtx, "", framed, opts.CompactArrays)
+	// JSON literals stay marked until RemovePreserve has walked the output
+	compacted, err := api.compact(activeCtx, "", framed, opts.CompactArrays)
 	if err != nil {
 		return nil, err
 	}
@@ -517,6 +519,7 @@ func (jldp *JsonLdProcessor) Frame(input interface{}, frame interface{}, opts *J
 	if err != nil {
 		return nil, err
 	}
+	withoutLiterals(rval)
 
 	return rval, nil
 }

@@ -16,6 +16,7 @@ package ld
 
 import (
 	"sort"
+	"strings"
 )
 
 // UsagesNode is a helper class for node usages
@@ -55,42 +56,25 @@ func IsReferencedOnce(node *NodeMapNode, referencedOnce map[string]*UsagesNode) 
 	return present && referencedOnceUsage != nil
 }
 
-// IsWellFormedListNode is a helper function for 4.3.3
+// IsWellFormedListNode reports whether the node can become an item of a @list
+// (JSON-LD 1.1 API §8.4.2): a blank node with one rdf:first, one rdf:rest and
+// nothing else but an optional @type of rdf:List.
 func (nmn *NodeMapNode) IsWellFormedListNode() bool {
-	keys := 0
-	v, containsRdfFirst := nmn.Values[RDFFirst]
-	if containsRdfFirst {
-		keys++
-		vList, isList := v.([]interface{})
-		if !(isList && len(vList) == 1) {
-			return false
-		}
-	}
-	v, containsRdfRest := nmn.Values[RDFRest]
-	if containsRdfRest {
-		keys++
-		vList, isList := v.([]interface{})
-		if !(isList && len(vList) == 1) {
-			return false
-		}
-	}
-	v, containsType := nmn.Values["@type"]
-	if containsType {
-		keys++
-		vList, isList := v.([]interface{})
-		if !(isList && len(vList) == 1 && vList[0] == RDFList) {
-			return false
-		}
-	}
-	// TODO: SPEC: 4.3.3 has no mention of @id
-	_, containsID := nmn.Values["@id"]
-	if containsID {
-		keys++
-	}
-	if keys < len(nmn.Values) {
+	id, _ := nmn.Values["@id"].(string)
+	first, _ := nmn.Values[RDFFirst].([]interface{})
+	rest, _ := nmn.Values[RDFRest].([]interface{})
+	if !strings.HasPrefix(id, "_:") || len(first) != 1 || len(rest) != 1 {
 		return false
 	}
-	return true
+	entries := 3
+	if types, hasType := nmn.Values["@type"]; hasType {
+		entries++
+		typeList, _ := types.([]interface{})
+		if len(typeList) != 1 || typeList[0] != RDFList {
+			return false
+		}
+	}
+	return len(nmn.Values) == entries
 }
 
 // Serialize returns this node without the usages variable
@@ -111,6 +95,7 @@ func (api *JsonLdApi) FromRDF(dataset *RDFDataset, opts *JsonLdOptions) ([]inter
 	graphMap := make(map[string]map[string]*NodeMapNode)
 	graphMap["@default"] = defaultGraph
 	referencedOnceMap := make(map[string]*UsagesNode)
+	nv := newNodeValues()
 
 	// 3/3.1)
 	for name, graph := range dataset.Graphs {
@@ -147,7 +132,7 @@ func (api *JsonLdApi) FromRDF(dataset *RDFDataset, opts *JsonLdOptions) ([]inter
 
 			// 3.5.4)
 			if predicate == RDFType && (IsIRI(object) || IsBlankNode(object)) && !opts.UseRdfType {
-				MergeValue(node.Values, "@type", object.GetValue())
+				nv.add(node.Values, "@type", object.GetValue())
 				continue
 			}
 
@@ -158,7 +143,7 @@ func (api *JsonLdApi) FromRDF(dataset *RDFDataset, opts *JsonLdOptions) ([]inter
 			}
 
 			// 3.5.6+7)
-			mergeValue(node.Values, predicate, value, dataset.parsedWithoutDuplicates)
+			nv.add(node.Values, predicate, value)
 
 			// 3.5.8)
 			if IsBlankNode(object) || IsIRI(object) {
@@ -193,22 +178,31 @@ func (api *JsonLdApi) FromRDF(dataset *RDFDataset, opts *JsonLdOptions) ([]inter
 			// 4.3.2)
 			list := make([]interface{}, 0)
 			listNodes := make([]string, 0)
+			// A usage can lie in another graph, where the same blank node can
+			// have another rdf:rest: such lists can form a ring, which has no
+			// @list form.
+			inList := make(map[string]struct{})
+			isRing := false
 			// 4.3.3)
 			for property == RDFRest && IsReferencedOnce(node, referencedOnceMap) && node.IsWellFormedListNode() {
+				nodeID := node.Values["@id"].(string)
+				if _, isRing = inList[nodeID]; isRing {
+					break
+				}
+				inList[nodeID] = struct{}{}
 				// 4.3.3.1)
 				list = append(list, node.Values[RDFFirst].([]interface{})[0])
 				// 4.3.3.2)
-				listNodes = append(listNodes, node.Values["@id"].(string))
+				listNodes = append(listNodes, nodeID)
 				// 4.3.3.3)
-				nodeUsage := referencedOnceMap[node.Values["@id"].(string)]
+				nodeUsage := referencedOnceMap[nodeID]
 				// 4.3.3.4)
 				node = nodeUsage.node
 				property = nodeUsage.property
 				head = nodeUsage.value
-				// if node is not a blank node, then list head found
-				if !IsBlankNodeValue(node.Values) {
-					break
-				}
+			}
+			if isRing {
+				continue
 			}
 
 			// 4.3.5)

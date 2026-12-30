@@ -77,7 +77,7 @@ func (api *JsonLdApi) generateNodeMap(nv *nodeValues, element interface{}, graph
 			}
 			newTypes[i] = typeStr
 		}
-		if IsValue(element) {
+		if _, isArray := typeVal.([]interface{}); !isArray && IsValue(element) {
 			elem["@type"] = newTypes[0]
 		} else {
 			elem["@type"] = newTypes

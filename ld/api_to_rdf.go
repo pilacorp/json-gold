@@ -25,6 +25,7 @@ func (api *JsonLdApi) ToRDF(input interface{}, opts *JsonLdOptions) (*RDFDataset
 	}
 
 	dataset := NewRDFDataset()
+	validity := newTermValidity()
 
 	for graphName, graphVal := range nodeMap {
 		// 4.1)
@@ -35,7 +36,8 @@ func (api *JsonLdApi) ToRDF(input interface{}, opts *JsonLdOptions) (*RDFDataset
 			continue
 		}
 		graph := graphVal.(map[string]interface{})
-		if err := dataset.graphToRDF(graphName, graph, issuer, opts.ProduceGeneralizedRdf, opts.SafeMode); err != nil {
+		err := dataset.graphToRDF(graphName, graph, issuer, opts.ProduceGeneralizedRdf, opts.SafeMode, validity)
+		if err != nil {
 			return nil, err
 		}
 	}

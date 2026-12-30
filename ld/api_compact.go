@@ -29,10 +29,22 @@ import (
 func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element interface{},
 	compactArrays bool) (interface{}, error) {
 
+	compacted, err := api.compact(activeCtx, activeProperty, element, compactArrays)
+	if err != nil {
+		return nil, err
+	}
+	return withoutLiterals(compacted), nil
+}
+
+// compact is Compact, with the value of every JSON literal in the output held
+// in a jsonLiteral.
+func (api *JsonLdApi) compact(activeCtx *Context, activeProperty string, element interface{},
+	compactArrays bool) (interface{}, error) {
+
 	if elementList, isList := element.([]interface{}); isList {
 		result := make([]interface{}, 0)
 		for _, item := range elementList {
-			compactedItem, err := api.Compact(activeCtx, activeProperty, item, compactArrays)
+			compactedItem, err := api.compact(activeCtx, activeProperty, item, compactArrays)
 			if err != nil {
 				return nil, err
 			}
@@ -61,16 +73,12 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 		// do value compaction on @values and subject references
 		if IsValue(elem) || IsSubjectReference(elem) {
-			compactedValue, err := activeCtx.CompactValue(activeProperty, elem)
+			compactedValue, err := activeCtx.compactValue(activeProperty, elem)
 			if err != nil {
 				return nil, err
 			}
 
-			propType := ""
-			if td := activeCtx.GetTermDefinition(activeProperty); td != nil {
-				propType = td.Type
-			}
-			if _, isMap := compactedValue.(map[string]interface{}); !isMap || propType == "@json" {
+			if _, isMap := compactedValue.(map[string]interface{}); !isMap {
 				return compactedValue, nil
 			}
 		}
@@ -79,7 +87,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 		// recursively compact this item to an array
 		if list, containsList := elem["@list"]; containsList {
 			if isListContainer := activeCtx.HasContainerMapping(activeProperty, "@list"); isListContainer {
-				return api.Compact(activeCtx, activeProperty, list, compactArrays)
+				return api.compact(activeCtx, activeProperty, list, compactArrays)
 			}
 		}
 
@@ -219,7 +227,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 			if expandedProperty == "@reverse" {
 
-				compactedObject, err := api.Compact(activeCtx, "@reverse", expandedValue, compactArrays)
+				compactedObject, err := api.compact(activeCtx, "@reverse", expandedValue, compactArrays)
 				if err != nil {
 					return nil, err
 				}
@@ -251,7 +259,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 
 			if expandedProperty == "@preserve" {
 				// compact using activeProperty
-				compactedValue, err := api.Compact(activeCtx, activeProperty, expandedValue, compactArrays)
+				compactedValue, err := api.compact(activeCtx, activeProperty, expandedValue, compactArrays)
 				if err != nil {
 					return nil, err
 				}
@@ -268,6 +276,10 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 				alias, err := activeCtx.CompactIri(expandedProperty, nil, false, false)
 				if err != nil {
 					return nil, err
+				}
+				if expandedProperty == "@value" {
+					// §6.1.2 step 12.6.2 sets the entry to the value as it is
+					expandedValue = jsonLiteral{expandedValue}
 				}
 				AddValue(result, alias, expandedValue, false, false, true, false)
 				continue
@@ -324,6 +336,13 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 				isIndexContainer := activeCtx.HasContainerMapping(itemActiveProperty, "@index")
 				isIDContainer := activeCtx.HasContainerMapping(itemActiveProperty, "@id")
 				isTypeContainer := activeCtx.HasContainerMapping(itemActiveProperty, "@type")
+				if activeCtx.GetTypeMapping(itemActiveProperty) == "@json" {
+					// Expansion reads what stands under such a term as the literal, a
+					// map too (§5.1.2 step 13.6). Term selection offers no value such a
+					// term with a map, but one named by its own IRI is found by that name,
+					// for a value that is no literal too.
+					isLanguageContainer, isIndexContainer, isIDContainer = false, false, false
+				}
 				isMapContainer := isLanguageContainer || isIndexContainer || isIDContainer || isTypeContainer
 
 				// if itemActiveProperty is a @nest property, add values to nestResult, otherwise result
@@ -361,7 +380,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 				}
 
 				// recursively compact expanded item
-				compactedItem, err := api.Compact(activeCtx, itemActiveProperty, elementToCompact, compactArrays)
+				compactedItem, err := api.compact(activeCtx, itemActiveProperty, elementToCompact, compactArrays)
 				if err != nil {
 					return nil, err
 				}
@@ -443,9 +462,14 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 							compactedItem = map[string]interface{}{
 								includedKey: compactedItem,
 							}
+						} else if isArray && len(compactedItemArray) == 1 {
+							// a literal is added as such, not as an array of one
+							if literal, isLiteral := compactedItemArray[0].(jsonLiteral); isLiteral {
+								compactedItem = literal
+							}
 						}
 
-						AddValue(nestResult, itemActiveProperty, compactedItem, asArray, false, true, false)
+						addCompacted(nestResult, itemActiveProperty, compactedItem, asArray)
 					} else {
 						if isMapContainer {
 							if err := claimTermShape(itemActiveProperty, false); err != nil {
@@ -499,7 +523,9 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						nestResult[itemActiveProperty] = mapObject
 					}
 
+					// An item without a key goes under @none. "" is a key.
 					var mapKey string
+					var hasKey bool
 
 					if isLanguageContainer {
 						compactedItemMap, isMap := compactedItem.(map[string]interface{})
@@ -508,7 +534,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 							compactedItem = compactedItemValue
 						}
 						if v, found := expandedItemMap["@language"]; found {
-							mapKey = v.(string)
+							mapKey, hasKey = v.(string)
 						}
 					} else if isIndexContainer {
 
@@ -532,7 +558,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						}
 
 						if indexKey == "@index" {
-							mapKey, _ = expandedItemMap["@index"].(string)
+							mapKey, hasKey = expandedItemMap["@index"].(string)
 							if compactedItemMap, isMap := compactedItem.(map[string]interface{}); isMap {
 								delete(compactedItemMap, containerKey)
 							}
@@ -556,10 +582,14 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 								mapKeyVal = propsArray[0]
 								others = propsArray[1:]
 							}
-							var isString bool
-							if mapKey, isString = mapKeyVal.(string); !isString {
-								mapKey = ""
-							} else {
+							if literal, isLiteral := mapKeyVal.(jsonLiteral); isLiteral {
+								mapKeyVal = literal.value
+							}
+							// §6.1.2: the map key is the first value of the
+							// container key, and that entry is removed; no
+							// exception for a value equal to an alias of @none.
+							mapKey, hasKey = mapKeyVal.(string)
+							if hasKey {
 								switch len(others) {
 								case 0:
 									delete(compactedItemMap, containerKey)
@@ -578,11 +608,15 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						// A null @id (keyword-like IRI) leaves map key null, and
 						// so does an item a coercing term compacted to a plain
 						// IRI string; both go under @none (§6.1.2 step 12.8.9.10).
-						mapKey = ""
 						if compactedItemMap, isMap := compactedItem.(map[string]interface{}); isMap {
-							if compactedItemValue, containsValue := compactedItemMap[idKey]; containsValue {
-								mapKey, _ = compactedItemValue.(string)
-								delete(compactedItemMap, idKey)
+							if id, hasID := compactedItemMap[idKey]; hasID {
+								// §6.1.2: the map key is the @id value; that entry
+								// is removed. No alias-of-@none exception (as for a
+								// property index above).
+								mapKey, hasKey = id.(string)
+								if hasKey || id == nil {
+									delete(compactedItemMap, idKey)
+								}
 							}
 						}
 					} else if isTypeContainer {
@@ -597,7 +631,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						if compactedItemMap, isMap := compactedItem.(map[string]interface{}); isMap {
 							types := Arrayify(compactedItemMap[typeKey])
 							if len(types) > 0 {
-								mapKey, _ = types[0].(string)
+								mapKey, hasKey = types[0].(string)
 								types = types[1:]
 							}
 							switch len(types) {
@@ -613,7 +647,7 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 							// without @type
 							if len(compactedItemMap) == 1 {
 								if idVal, hasID := expandedItemMap["@id"]; hasID {
-									compactedItem, err = api.Compact(activeCtx, itemActiveProperty,
+									compactedItem, err = api.compact(activeCtx, itemActiveProperty,
 										map[string]interface{}{
 											"@id": idVal,
 										}, compactArrays)
@@ -625,21 +659,21 @@ func (api *JsonLdApi) Compact(activeCtx *Context, activeProperty string, element
 						}
 					}
 
-					if mapKey == "" {
+					if !hasKey {
 						mapKey, err = activeCtx.CompactIri("@none", nil, true, false)
 						if err != nil {
 							return nil, err
 						}
 					}
 
-					AddValue(mapObject, mapKey, compactedItem, isSetContainer, false, true, false)
+					addCompacted(mapObject, mapKey, compactedItem, isSetContainer)
 				} else {
 					compactedItemArray, isArray := compactedItem.([]interface{})
 
 					asArray := !compactArrays || isSetContainer || isListContainer ||
 						(isArray && len(compactedItemArray) == 0) || expandedProperty == "@list" ||
 						expandedProperty == "@graph"
-					AddValue(nestResult, itemActiveProperty, compactedItem, asArray, false, true, false)
+					addCompacted(nestResult, itemActiveProperty, compactedItem, asArray)
 				}
 			}
 		}

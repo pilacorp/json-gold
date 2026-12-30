@@ -270,7 +270,7 @@ func (api *JsonLdApi) expandElement(activeCtx *Context, activeProperty string, e
 						vStr, isString := v.(string)
 						// JSON-LD 1.1 API §5.1.2 step 15: the datatype must be an IRI,
 						// which RFC 3987 defines; a blank node identifier is not one.
-						if !(isEmptyObject(v) || (isString && wellFormedIRI(vStr))) {
+						if !(isEmptyObject(v) || (isString && activeCtx.shared.wellFormedIRI(vStr))) {
 							return nil, NewJsonLdError(InvalidTypedValue,
 								"an element containing @value and @type must have an absolute IRI for the value of @type")
 						}
@@ -596,7 +596,7 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 
 				}
 
-				expandedValue = value
+				expandedValue = CloneDocument(value)
 				if expandedValue == nil {
 					resultMap["@value"] = nil
 					continue
@@ -800,7 +800,14 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 		// The container, index, and reverse of this key come from the active
 		// context. termCtx is only the context the value is expanded with, and
 		// a scoped context of null would otherwise drop @container.
-		if activeCtx.HasContainerMapping(key, "@language") && isMap {
+		if td != nil && td.Type == "@json" {
+			// JSON-LD 1.1 API §5.1.2 step 13.6 comes before the steps for the
+			// container of the term, so a map here is the literal's own.
+			expandedValue = map[string]interface{}{
+				"@type":  "@json",
+				"@value": CloneDocument(value),
+			}
+		} else if activeCtx.HasContainerMapping(key, "@language") && isMap {
 			var expandedValueList []interface{}
 
 			dir, hasDir := td.Direction, td.HasDirection
@@ -810,6 +817,8 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 				if err != nil {
 					return err
 				}
+				// the values of one entry share one lower-case tag
+				tag := strings.ToLower(language)
 				languageList := Arrayify(valueMap[language])
 				for _, item := range languageList {
 					if item == nil {
@@ -825,11 +834,11 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 						"@value": item,
 					}
 					if expandedLanguage != "@none" {
-						v["@language"] = strings.ToLower(language)
+						v["@language"] = tag
 					}
 					if hasDir {
 						if dir != nil {
-							v["@direction"] = dir
+							v["@direction"] = *dir
 						}
 					} else if defaultDir := termCtx.Values.Direction; defaultDir != "" {
 						v["@direction"] = defaultDir
@@ -872,7 +881,6 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 			}
 		} else {
 			isList := expandedProperty == "@list"
-			tdKey := activeCtx.GetTermDefinition(key)
 			if isList || expandedProperty == "@set" {
 				nextActiveProperty := activeProperty
 				if isList && expandedActiveProperty == "@graph" {
@@ -881,11 +889,6 @@ func (api *JsonLdApi) expandObject(activeCtx *Context, activeProperty string, ex
 				expandedValue, err = api.expandElement(termCtx, nextActiveProperty, value, opts, false, nil, keyPointer)
 				if err != nil {
 					return err
-				}
-			} else if tdKey != nil && tdKey.Type == "@json" {
-				expandedValue = map[string]interface{}{
-					"@type":  "@json",
-					"@value": value,
 				}
 			} else {
 				// 7.7)
@@ -1078,20 +1081,16 @@ func (api *JsonLdApi) expandIndexMap(activeCtx *Context, activeProperty string, 
 			return nil, err
 		}
 
+		isNone := indexCtx.isNone(key)
 		// expand for @type, but also for @none
-		var expandedKey interface{}
-		if propertyIndex != "" {
-			if key == "@none" {
-				expandedKey = "@none"
-			} else {
-				expandedKeyVal, err := indexCtx.ExpandValue(indexKey, key)
-				if err != nil {
-					return nil, err
-				}
-				expandedKey = expandedKeyVal
-			}
-		} else {
+		var expandedKey interface{} = "@none"
+		if propertyIndex == "" {
 			expandedKey, err = indexCtx.ExpandIri(key, false, true, nil, nil)
+			if err != nil {
+				return nil, err
+			}
+		} else if !isNone {
+			expandedKey, err = indexCtx.ExpandValue(indexKey, key)
 			if err != nil {
 				return nil, err
 			}
@@ -1148,8 +1147,12 @@ func (api *JsonLdApi) expandIndexMap(activeCtx *Context, activeProperty string, 
 					item["@type"] = []interface{}{key}
 				}
 			} else if IsValue(item) && indexKey != "@language" && indexKey != "@type" && indexKey != "@index" {
-				return nil, NewJsonLdError(InvalidValueObject,
-					fmt.Sprintf("Attempt to add illegal key to value object: %s", indexKey))
+				// §5.1.2 step 13.8.3.7.2: only a value under @none, or under an
+				// alias of it, gets no key
+				if !isNone {
+					return nil, NewJsonLdError(InvalidValueObject,
+						fmt.Sprintf("Attempt to add illegal key to value object: %s", indexKey))
+				}
 			} else if propertyIndex != "" {
 				// index is a property to be expanded, and values interpreted for that property
 				if expandedKey != "@none" {

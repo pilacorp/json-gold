@@ -91,7 +91,11 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 							}
 							na.blankNodeInfo[id] = bNodeInfo
 						}
-						bNodeInfo["quads"] = append(bNodeInfo["quads"].([]*Quad), quad)
+						// a quad that names the node twice is one quad of the node
+						quads := bNodeInfo["quads"].([]*Quad)
+						if len(quads) == 0 || quads[len(quads)-1] != quad {
+							bNodeInfo["quads"] = append(quads, quad)
+						}
 					}
 				}
 			}
@@ -249,7 +253,7 @@ func (na *NormalisationAlgorithm) Normalize(dataset *RDFDataset) {
 				continue
 			}
 			attrValue := (*nodePtr).GetValue()
-			if IsBlankNode(*nodePtr) && !strings.HasPrefix(attrValue, "_:c14n") {
+			if IsBlankNode(*nodePtr) {
 				*nodePtr = NewBlankNode(na.canonicalIssuer.GetId(attrValue))
 			}
 		}
@@ -275,21 +279,13 @@ func (na *NormalisationAlgorithm) Main(dataset *RDFDataset, opts *JsonLdOptions)
 	// handle output format
 	if opts.Format != "" {
 		if opts.Format == "application/n-quads" || opts.Format == "application/nquads" {
-			rval := ""
-			for _, n := range na.lines {
-				rval += n
-			}
-			return rval, nil
+			return strings.Join(na.lines, ""), nil
 		} else {
 			return nil, NewJsonLdError(UnknownFormat, opts.Format)
 		}
 	}
-	var rval []byte
-	for _, n := range na.lines {
-		rval = append(rval, []byte(n)...)
-	}
 
-	return ParseNQuads(string(rval))
+	return ParseNQuads(strings.Join(na.lines, ""))
 }
 
 // Sort interface

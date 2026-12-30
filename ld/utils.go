@@ -16,7 +16,6 @@ package ld
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"os"
 	"reflect"
@@ -95,43 +94,18 @@ func DeepCompare(v1 interface{}, v2 interface{}, listOrderMatters bool) bool {
 			}
 		}
 		return true
-	} else {
-		if v1 != v2 {
-			// perform additional checks. If the client code sets UseNumber() property
-			// of json.Decoder to decode numbers (see https://golang.org/pkg/encoding/json/#Decoder.UseNumber ),
-			// simple comparison will fail.
-			return normalizeValue(v1) == normalizeValue(v2)
-		} else {
-			return true
-		}
 	}
-}
-
-// normalizeValue allows comparisons between json.Number and float/integer values.
-func normalizeValue(v interface{}) string {
-	floatVal, isFloat := v.(float64)
-
-	if !isFloat {
-		if number, isNumber := v.(json.Number); isNumber {
-			var floatErr error
-			floatVal, floatErr = number.Float64()
-			if floatErr == nil {
-				isFloat = true
-			}
-		}
-	}
-	if isFloat {
-		return fmt.Sprintf("%f", floatVal)
-	} else if str, isString := v.(string); isString {
-		return str
-	} else {
-		return fmt.Sprintf("%s", v)
-	}
+	// json.Decoder.UseNumber gives a json.Number where the default is a
+	// float64: the same number in either form is one value.
+	return v1 == v2 || sameValue(v1, v2)
 }
 
 func deepContains(values []interface{}, value interface{}) bool {
+	valueMap, _ := value.(map[string]interface{})
+	isLiteral := valueMap["@type"] == "@json"
 	for _, item := range values {
-		if DeepCompare(item, value, false) {
+		// the order of an array is part of a JSON literal
+		if isLiteral && sameValue(item, value) || !isLiteral && DeepCompare(item, value, false) {
 			return true
 		}
 	}
@@ -140,10 +114,6 @@ func deepContains(values []interface{}, value interface{}) bool {
 
 // MergeValue adds a value to a subject. If the value is an array, all values in the array will be added.
 func MergeValue(obj map[string]interface{}, key string, value interface{}) {
-	mergeValue(obj, key, value, false)
-}
-
-func mergeValue(obj map[string]interface{}, key string, value interface{}, assumeNoDuplicates bool) {
 	if obj == nil {
 		return
 	}
@@ -154,7 +124,7 @@ func mergeValue(obj map[string]interface{}, key string, value interface{}, assum
 	}
 	valueMap, isMap := value.(map[string]interface{})
 	_, valueContainsList := valueMap["@list"]
-	if key == "@list" || (isMap && valueContainsList) || assumeNoDuplicates || !deepContains(values, value) {
+	if key == "@list" || (isMap && valueContainsList) || !deepContains(values, value) {
 		values = append(values, value)
 	}
 	obj[key] = values
